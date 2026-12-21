@@ -8,6 +8,9 @@
   const WORDS = Array.isArray(window.WORDS) ? window.WORDS : [];
   const WORD_MAP = new Map(WORDS.map((item) => [item.w.toLowerCase(), item]));
   const STORAGE_KEY = 'ciya3500_v1';
+  const CLOUD_URL = 'https://afzovvufldfhxgsbuagp.supabase.co';
+  const CLOUD_KEY = 'sb_publishable_JW3Isd8jccm0ZO1xK89BPw_GgyLLWIS';
+  const CLOUD_SESSION_KEY = 'ciya3500_cloud_v1';
   const DAYS_PER_UNIT = 10;
   const INTERVALS = [1, 3, 7, 15, 30, 60];
   const GOAL_OPTIONS = [15, 20, 25, 30, 50];
@@ -31,6 +34,7 @@
     wordbookCaret: null,
     lessonHint: false
   };
+  let cloud = createCloudState();
 
   /* ---------------------------------------------------------
      small utilities
@@ -174,7 +178,8 @@
       days: {},
       words: {},
       badges: {},
-      settings: {}
+      settings: {},
+      updatedAt: ''
     };
   }
 
@@ -266,7 +271,8 @@
       days: sanitizeDays(source.days),
       words: sanitizeWords(source.words),
       badges: sanitizeBadges(source.badges),
-      settings: {}
+      settings: {},
+      updatedAt: typeof source.updatedAt === 'string' && !Number.isNaN(Date.parse(source.updatedAt)) ? source.updatedAt : ''
     };
   }
 
@@ -280,7 +286,7 @@
     }
   }
 
-  function saveState() {
+  function persistState() {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       return true;
@@ -293,6 +299,13 @@
     }
   }
 
+  function saveState() {
+    state.updatedAt = new Date().toISOString();
+    const saved = persistState();
+    if (saved) scheduleCloudSync();
+    return saved;
+  }
+
   function storageAvailable() {
     try {
       const key = '__ciya_storage_test__';
@@ -300,6 +313,515 @@
       localStorage.removeItem(key);
       return true;
     } catch (error) {
+      return false;
+    }
+  }
+
+  /* ---------------------------------------------------------
+     cloud sync (Supabase Auth + Postgres)
+     --------------------------------------------------------- */
+  function readCloudSession() {
+    try {
+      const raw = localStorage.getItem(CLOUD_SESSION_KEY);
+      if (!raw) return null;
+      const session = JSON.parse(raw);
+      if (!session || !session.access_token || !session.refresh_token || !session.user) return null;
+      return session;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function writeCloudSession(session) {
+    try {
+      localStorage.setItem(CLOUD_SESSION_KEY, JSON.stringify(session));
+    } catch (error) {
+      // The session stays in memory for this page; the user can sign in again next time.
+    }
+  }
+
+  function clearCloudSession() {
+    try {
+      localStorage.removeItem(CLOUD_SESSION_KEY);
+    } catch (error) {
+      // ignore
+    }
+  }
+
+  function createCloudState() {
+    const session = readCloudSession();
+    return {
+      session: session,
+      user: session ? session.user : null,
+      status: session ? 'signed-in' : 'signed-out',
+      error: '',
+      message: '',
+      email: '',
+      lastSync: 0,
+      syncing: false,
+      authBusy: false,
+      applying: false,
+      syncTimer: null
+    };
+  }
+
+  function cloudHeaders(session) {
+    return {
+      apikey: CLOUD_KEY,
+      Authorization: 'Bearer ' + session.access_token,
+      'Content-Type': 'application/json'
+    };
+  }
+
+  async function cloudRequest(path, options) {
+    let response;
+    try {
+      response = await fetch(CLOUD_URL + path, options);
+    } catch (error) {
+      const networkError = new Error('网络连接失败，请检查网络');
+      networkError.network = true;
+      throw networkError;
+    }
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        data = text;
+      }
+    }
+    if (!response.ok) {
+      const message = data && (data.error_description || data.msg || data.error || data.message) || ('请求失败（' + response.status + '）');
+      const requestError = new Error(message);
+      requestError.status = response.status;
+      requestError.data = data;
+      throw requestError;
+    }
+    return data;
+  }
+
+  function cloudErrorMessage(error) {
+    const raw = error && error.message ? String(error.message) : '同步失败';
+    const map = {
+      'invalid login credentials': '邮箱或密码不正确',
+      'email not confirmed': '邮箱还没验证，请先点击邮件里的链接',
+      'user already registered': '这个邮箱已经注册过了，直接登录即可',
+      'password should be at least 6 characters': '密码至少 6 位',
+      'email rate limit exceeded': '发送太频繁，请稍后再试',
+      'is invalid': '邮箱格式不正确，请换一个邮箱',
+      'failed to fetch': '网络连接失败，请检查网络',
+      'networkerror when attempting to fetch resource.': '网络连接失败，请检查网络'
+    };
+    const lower = raw.toLowerCase();
+    for (const key of Object.keys(map)) {
+      if (lower.includes(key)) return map[key];
+    }
+    return raw;
+  }
+
+  function saveCloudSessionFromAuth(data) {
+    if (!data || !data.access_token || !data.user) throw new Error('登录失败');
+    const session = {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token,
+      expires_in: data.expires_in,
+      expires_at: Math.floor(Date.now() / 1000) + (Number(data.expires_in) || 3600),
+      user: data.user
+    };
+    writeCloudSession(session);
+    cloud.session = session;
+    cloud.user = session.user;
+    return session;
+  }
+
+  async function cloudSignIn(email, password) {
+    const data = await cloudRequest('/auth/v1/token?grant_type=password', {
+      method: 'POST',
+      headers: { apikey: CLOUD_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email, password: password })
+    });
+    return saveCloudSessionFromAuth(data);
+  }
+
+  async function cloudSignUp(email, password) {
+    const data = await cloudRequest('/auth/v1/signup', {
+      method: 'POST',
+      headers: { apikey: CLOUD_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email, password: password })
+    });
+    if (data && data.access_token) {
+      saveCloudSessionFromAuth(data);
+      return { confirmed: true, message: '' };
+    }
+    if (data && Array.isArray(data.identities) && data.identities.length === 0) {
+      return { confirmed: false, message: '这个邮箱可能已经注册过了，请直接点“登录”。' };
+    }
+    return { confirmed: false, message: '验证邮件已发送，请点击邮件里的链接后再回来登录。' };
+  }
+
+  async function ensureFreshSession() {
+    if (!cloud.session) throw new Error('未登录');
+    const now = Math.floor(Date.now() / 1000);
+    if (!cloud.session.expires_at || cloud.session.expires_at > now + 60) return cloud.session;
+    if (!cloud.session.refresh_token) {
+      clearCloudSession();
+      cloud.session = null;
+      cloud.user = null;
+      cloud.status = 'signed-out';
+      throw new Error('登录已过期，请重新登录');
+    }
+    try {
+      const data = await cloudRequest('/auth/v1/token?grant_type=refresh_token', {
+        method: 'POST',
+        headers: { apikey: CLOUD_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: cloud.session.refresh_token })
+      });
+      return saveCloudSessionFromAuth(data);
+    } catch (error) {
+      clearCloudSession();
+      cloud.session = null;
+      cloud.user = null;
+      cloud.status = 'signed-out';
+      throw new Error('登录已过期，请重新登录');
+    }
+  }
+
+  async function fetchCloudProgress() {
+    const session = await ensureFreshSession();
+    const data = await cloudRequest('/rest/v1/progress?select=user_id,data,updated_at&user_id=eq.' + encodeURIComponent(session.user.id), {
+      headers: cloudHeaders(session)
+    });
+    return Array.isArray(data) ? (data[0] || null) : null;
+  }
+
+  async function uploadCloudProgress(data) {
+    const session = await ensureFreshSession();
+    await cloudRequest('/rest/v1/progress?on_conflict=user_id', {
+      method: 'POST',
+      headers: Object.assign({}, cloudHeaders(session), { Prefer: 'resolution=merge-duplicates,return=minimal' }),
+      body: JSON.stringify({
+        user_id: session.user.id,
+        data: data,
+        updated_at: new Date().toISOString()
+      })
+    });
+  }
+
+  function hasProgress(data) {
+    if (!data) return false;
+    return Object.keys(data.words || {}).length > 0 || Object.keys(data.days || {}).length > 0 || Number(data.xp || 0) > 0;
+  }
+
+  function applyCloudState(row) {
+    cloud.applying = true;
+    try {
+      state = sanitizeState(row.data);
+      state.updatedAt = row.updated_at || state.updatedAt || new Date().toISOString();
+      persistState();
+    } finally {
+      cloud.applying = false;
+    }
+    render();
+  }
+
+  async function syncAfterLogin(options) {
+    const opts = options || {};
+    if (!cloud.session) return;
+    if (navigator.onLine === false) {
+      cloud.status = 'offline';
+      cloud.error = '';
+      refreshCloudUI();
+      return;
+    }
+    cloud.syncing = true;
+    cloud.status = 'syncing';
+    cloud.error = '';
+    refreshCloudUI();
+    try {
+      const row = await fetchCloudProgress();
+      const localHas = hasProgress(state);
+      if (!row || !hasProgress(row.data)) {
+        await uploadCloudProgress(state);
+        cloud.status = 'synced';
+        cloud.error = '';
+        cloud.lastSync = Date.now();
+        if (!opts.silent) showToast(localHas ? '本机进度已上传到云端' : '已连接云端，进度会自动保存');
+      } else if (!localHas) {
+        cloud.status = 'synced';
+        cloud.error = '';
+        cloud.lastSync = Date.now();
+        applyCloudState(row);
+        if (!opts.silent) showToast('已从云端恢复进度');
+      } else {
+        const cloudTime = Date.parse(row.updated_at || '') || 0;
+        const localTime = Date.parse(state.updatedAt || '') || 0;
+        if (localTime > cloudTime + 5000) {
+          await uploadCloudProgress(state);
+          cloud.status = 'synced';
+          cloud.error = '';
+          cloud.lastSync = Date.now();
+          if (!opts.silent) showToast('本机进度较新，已上传到云端');
+        } else {
+          cloud.status = 'synced';
+          cloud.error = '';
+          cloud.lastSync = Date.now();
+          applyCloudState(row);
+          if (!opts.silent) showToast('已从云端恢复进度');
+        }
+      }
+    } catch (error) {
+      cloud.status = navigator.onLine === false ? 'offline' : 'error';
+      cloud.error = cloudErrorMessage(error);
+      if (!opts.silent) showToast('云同步失败：' + cloud.error, 'bad', 5000);
+      if (error.status === 401) {
+        clearCloudSession();
+        cloud.session = null;
+        cloud.user = null;
+        cloud.status = 'signed-out';
+      }
+    } finally {
+      cloud.syncing = false;
+      refreshCloudUI();
+    }
+  }
+
+  async function syncToCloud(options) {
+    const opts = options || {};
+    if (!cloud.session) return;
+    if (navigator.onLine === false) {
+      cloud.status = 'offline';
+      refreshCloudUI();
+      return;
+    }
+    cloud.syncing = true;
+    cloud.status = 'syncing';
+    cloud.error = '';
+    refreshCloudUI();
+    try {
+      await uploadCloudProgress(state);
+      cloud.status = 'synced';
+      cloud.error = '';
+      cloud.lastSync = Date.now();
+      if (!opts.silent) showToast('已同步到云端');
+    } catch (error) {
+      cloud.status = navigator.onLine === false ? 'offline' : 'error';
+      cloud.error = cloudErrorMessage(error);
+      if (!opts.silent) showToast('云同步失败：' + cloud.error, 'bad', 5000);
+      if (error.status === 401) {
+        clearCloudSession();
+        cloud.session = null;
+        cloud.user = null;
+        cloud.status = 'signed-out';
+      }
+    } finally {
+      cloud.syncing = false;
+      refreshCloudUI();
+    }
+  }
+
+  function scheduleCloudSync() {
+    if (!cloud.session || cloud.applying) return;
+    if (cloud.syncTimer) clearTimeout(cloud.syncTimer);
+    cloud.syncTimer = setTimeout(function () {
+      cloud.syncTimer = null;
+      syncToCloud({ silent: true });
+    }, 1200);
+  }
+
+  function refreshCloudUI() {
+    if (route !== 'profile') return;
+    const panel = document.getElementById('cloud-panel');
+    if (!panel) return;
+    const active = document.activeElement;
+    if (active && panel.contains(active) && active.tagName === 'INPUT') return;
+    panel.outerHTML = renderCloudPanel();
+  }
+
+  function renderCloudPanel() {
+    if (cloud.session) {
+      let statusText = '已登录';
+      if (cloud.status === 'syncing') {
+        statusText = '正在同步…';
+      } else if (cloud.status === 'synced') {
+        statusText = '已同步' + (cloud.lastSync ? ' · ' + new Date(cloud.lastSync).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '');
+      } else if (cloud.status === 'offline') {
+        statusText = '当前离线，联网后会自动同步';
+      } else if (cloud.status === 'error') {
+        statusText = '同步失败：' + (cloud.error || '请稍后重试');
+      }
+      const email = cloud.user && cloud.user.email ? escapeHtml(cloud.user.email) : '已登录';
+      return '<section class="panel" id="cloud-panel">' +
+        '<div class="panel-head"><div><div class="panel-title">云同步</div><div class="panel-sub">换手机登录同一账号，进度会自动恢复。</div></div></div>' +
+        '<div class="cloud-signed-in">' +
+          '<div class="cloud-email">' + email + '</div>' +
+          '<div class="cloud-status">' + escapeHtml(statusText) + '</div>' +
+          '<div class="data-actions" style="margin-top:12px">' +
+            '<button class="btn btn-sm btn-soft" data-action="cloud-sync"' + (cloud.syncing ? ' disabled' : '') + '>' + (cloud.syncing ? '同步中…' : '立即同步') + '</button>' +
+            '<button class="btn btn-sm" data-action="cloud-sign-out">退出登录</button>' +
+          '</div>' +
+          '<div class="small muted" style="margin-top:10px">本机进度会保留；退出后停止自动同步。</div>' +
+        '</div>' +
+      '</section>';
+    }
+    return '<section class="panel" id="cloud-panel">' +
+      '<div class="panel-head"><div><div class="panel-title">云同步</div><div class="panel-sub">用邮箱注册 / 登录，换手机也能恢复进度。</div></div></div>' +
+      '<div class="cloud-form">' +
+        '<div class="field"><label for="cloud-email">邮箱</label><input id="cloud-email" type="email" autocomplete="email" value="' + escapeHtml(cloud.email || '') + '" placeholder="name@example.com"></div>' +
+        '<div class="field"><label for="cloud-password">密码</label><input id="cloud-password" type="password" autocomplete="current-password" placeholder="至少 6 位"></div>' +
+        '<div class="data-actions">' +
+          '<button class="btn btn-sm btn-primary" data-action="cloud-sign-in"' + (cloud.authBusy ? ' disabled' : '') + '>' + (cloud.authBusy ? '请稍候…' : '登录') + '</button>' +
+          '<button class="btn btn-sm btn-soft" data-action="cloud-sign-up"' + (cloud.authBusy ? ' disabled' : '') + '>注册</button>' +
+        '</div>' +
+        (cloud.message ? '<div class="cloud-message">' + escapeHtml(cloud.message) + '</div>' : '') +
+        (cloud.error ? '<div class="cloud-error">' + escapeHtml(cloud.error) + '</div>' : '') +
+        '<div class="small muted">注册后需要点击邮箱里的验证链接，再回来登录。未登录时，进度只保存在本机。</div>' +
+      '</div>' +
+    '</section>';
+  }
+
+  function validateCloudCredentials() {
+    const emailEl = document.getElementById('cloud-email');
+    const passwordEl = document.getElementById('cloud-password');
+    const email = emailEl ? emailEl.value.trim() : '';
+    const password = passwordEl ? passwordEl.value : '';
+    cloud.email = email;
+    if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
+      cloud.error = '请输入有效的邮箱地址';
+      cloud.message = '';
+      refreshCloudUI();
+      return null;
+    }
+    if (!password || password.length < 6) {
+      cloud.error = '密码至少 6 位';
+      cloud.message = '';
+      refreshCloudUI();
+      return null;
+    }
+    return { email: email, password: password };
+  }
+
+  async function handleCloudSignIn() {
+    const credentials = validateCloudCredentials();
+    if (!credentials) return;
+    cloud.authBusy = true;
+    cloud.error = '';
+    cloud.message = '';
+    refreshCloudUI();
+    try {
+      await cloudSignIn(credentials.email, credentials.password);
+      cloud.authBusy = false;
+      cloud.status = 'signed-in';
+      await syncAfterLogin({ silent: false });
+    } catch (error) {
+      cloud.authBusy = false;
+      cloud.error = cloudErrorMessage(error);
+      cloud.status = 'signed-out';
+      refreshCloudUI();
+    }
+  }
+
+  async function handleCloudSignUp() {
+    const credentials = validateCloudCredentials();
+    if (!credentials) return;
+    cloud.authBusy = true;
+    cloud.error = '';
+    cloud.message = '';
+    refreshCloudUI();
+    try {
+      const result = await cloudSignUp(credentials.email, credentials.password);
+      cloud.authBusy = false;
+      if (result.confirmed) {
+        cloud.status = 'signed-in';
+        cloud.message = '注册成功，正在同步…';
+        await syncAfterLogin({ silent: false });
+      } else {
+        cloud.status = 'signed-out';
+        cloud.message = result.message || '验证邮件已发送，请点击邮件里的链接后再回来登录。';
+        refreshCloudUI();
+      }
+    } catch (error) {
+      cloud.authBusy = false;
+      cloud.error = cloudErrorMessage(error);
+      cloud.status = 'signed-out';
+      refreshCloudUI();
+    }
+  }
+
+  async function handleCloudSignOut() {
+    if (!window.confirm('退出登录后，本机进度会保留，但不再自动同步。确定退出？')) return;
+    if (cloud.session) {
+      try {
+        await fetch(CLOUD_URL + '/auth/v1/logout', {
+          method: 'POST',
+          headers: { apikey: CLOUD_KEY, Authorization: 'Bearer ' + cloud.session.access_token }
+        });
+      } catch (error) {
+        // Local sign-out still proceeds when the network is unavailable.
+      }
+    }
+    clearCloudSession();
+    cloud.session = null;
+    cloud.user = null;
+    cloud.status = 'signed-out';
+    cloud.error = '';
+    cloud.message = '';
+    cloud.lastSync = 0;
+    cloud.syncing = false;
+    refreshCloudUI();
+    showToast('已退出登录，本机进度仍然保留');
+  }
+
+  async function handleCloudSync() {
+    if (!cloud.session) return;
+    await syncAfterLogin({ silent: false });
+  }
+
+  async function initCloud() {
+    if (!cloud.session) {
+      cloud.status = 'signed-out';
+      return;
+    }
+    cloud.status = 'signed-in';
+    cloud.user = cloud.session.user || null;
+    try {
+      await ensureFreshSession();
+      await syncAfterLogin({ silent: true });
+    } catch (error) {
+      cloud.status = navigator.onLine === false ? 'offline' : 'error';
+      cloud.error = cloudErrorMessage(error);
+      refreshCloudUI();
+    }
+  }
+
+  async function consumeAuthHash() {
+    const raw = location.hash.replace(/^#/, '');
+    if (!raw || raw.startsWith('/')) return false;
+    const params = new URLSearchParams(raw);
+    const accessToken = params.get('access_token');
+    const refreshToken = params.get('refresh_token');
+    if (!accessToken || !refreshToken) return false;
+    const expiresIn = Number(params.get('expires_in')) || 3600;
+    history.replaceState(null, '', location.pathname + location.search + '#/home');
+    try {
+      const user = await cloudRequest('/auth/v1/user', {
+        headers: { apikey: CLOUD_KEY, Authorization: 'Bearer ' + accessToken }
+      });
+      const session = {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        expires_in: expiresIn,
+        expires_at: Math.floor(Date.now() / 1000) + expiresIn,
+        user: user
+      };
+      writeCloudSession(session);
+      cloud.session = session;
+      cloud.user = user;
+      cloud.status = 'signed-in';
+      cloud.error = '';
+      return true;
+    } catch (error) {
+      cloud.error = '邮箱验证链接已失效，请重新登录或注册。';
       return false;
     }
   }
@@ -1240,7 +1762,7 @@
     '</section>';
 
     const settings = '<section class="panel">' +
-      '<div class="panel-head"><div><div class="panel-title">学习设置</div><div class="panel-sub">改完立即生效，数据只保存在本机。</div></div></div>' +
+      '<div class="panel-head"><div><div class="panel-title">学习设置</div><div class="panel-sub">改完立即生效；未登录时数据只保存在本机。</div></div></div>' +
       '<div class="settings-form">' +
         '<div class="field"><label for="set-name">你的名字</label><input id="set-name" type="text" data-input="name" value="' + escapeHtml(state.profile.name) + '" maxlength="20" placeholder="小词芽"></div>' +
         '<div class="field"><label for="set-goal">每日新词</label><select id="set-goal" data-change="goal">' +
@@ -1263,7 +1785,7 @@
     '</section>';
 
     const dataPanel = '<section class="panel">' +
-      '<div class="panel-head"><div><div class="panel-title">数据与备份</div><div class="panel-sub">换设备或换浏览器时，用导出 / 导入迁移进度。</div></div></div>' +
+      '<div class="panel-head"><div><div class="panel-title">数据与备份</div><div class="panel-sub">换设备或换浏览器时，可用云同步，也可以导出 / 导入备份。</div></div></div>' +
       '<div class="data-actions">' +
         '<button class="btn btn-sm btn-soft" data-action="export-json">导出进度</button>' +
         '<button class="btn btn-sm btn-blue" data-action="export-csv">导出学习报告</button>' +
@@ -1294,7 +1816,7 @@
       about +
     '</div>';
 
-    const side = '<aside class="profile-side">' + settings + dataPanel + '</aside>';
+    const side = '<aside class="profile-side">' + renderCloudPanel() + settings + dataPanel + '</aside>';
 
     return '<div class="page-head">' +
       '<div><div class="eyebrow">我的词林</div><h1 class="page-title">' + profileTitle + '</h1><p class="page-sub">每天 ' + getGoal() + ' 个新词，' + totalDays + ' 天种下一片词林。这里记录你的节奏、徽章和设置。</p></div>' +
@@ -2487,6 +3009,18 @@
       case 'import-json':
         triggerImport();
         break;
+      case 'cloud-sign-in':
+        handleCloudSignIn();
+        break;
+      case 'cloud-sign-up':
+        handleCloudSignUp();
+        break;
+      case 'cloud-sign-out':
+        handleCloudSignOut();
+        break;
+      case 'cloud-sync':
+        handleCloudSync();
+        break;
       case 'reset-data':
         resetData();
         break;
@@ -2638,6 +3172,21 @@
 
   window.addEventListener('beforeunload', () => { saveState(); });
 
+  window.addEventListener('online', () => {
+    if (!cloud.session) return;
+    cloud.status = 'signed-in';
+    scheduleCloudSync();
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !cloud.session) return;
+    if (cloud.syncTimer) {
+      clearTimeout(cloud.syncTimer);
+      cloud.syncTimer = null;
+    }
+    syncToCloud({ silent: true });
+  });
+
   window.addEventListener('storage', (event) => {
     if (event.key !== STORAGE_KEY) return;
     if (route === 'lesson' || route === 'result' || modal) return;
@@ -2652,7 +3201,7 @@
   /* ---------------------------------------------------------
      boot
      --------------------------------------------------------- */
-  function init() {
+  async function init() {
     if (!WORDS.length) {
       const app = document.getElementById('app');
       if (app) {
@@ -2660,9 +3209,15 @@
       }
       return;
     }
+    const verified = await consumeAuthHash();
     if (!location.hash) location.hash = '#/home';
     route = parseRoute();
     render();
+    if (verified) {
+      showToast('邮箱验证成功，已自动登录');
+    } else if (cloud.error) {
+      showToast(cloud.error, 'bad', 5000);
+    }
     if (!storageAvailable()) {
       storageWarningShown = true;
       showToast('浏览器本地存储不可用或已满，关闭页面后进度可能丢失，请及时导出 JSON 备份', 'bad', 6000);
@@ -2670,6 +3225,7 @@
     if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
     }
+    initCloud();
   }
 
   init();

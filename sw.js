@@ -1,5 +1,5 @@
 /* 词芽 3500 — offline cache */
-const CACHE_NAME = 'ciya3500-v5';
+const CACHE_NAME = 'ciya3500-v6';
 const ASSETS = [
   './',
   './index.html',

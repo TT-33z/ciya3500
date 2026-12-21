@@ -61,6 +61,7 @@
 - 图标：`assets/icon.svg` 为本项目原创绘制。
 - 字体：使用系统自带字体（Nunito、PingFang SC、Microsoft YaHei、Noto Sans SC、Trebuchet MS 等），不随项目分发字体文件。
 - 代码：`index.html`、`assets/styles.css`、`assets/app.js`、`manifest.json`、`sw.js`、`tools/build_words.py` 为本项目原创，代码采用 MIT License（见 `LICENSE`）。
+- 云同步服务：可选的邮箱登录与进度同步使用 [Supabase](https://supabase.com/) 的 Auth 和 Postgres。该功能为可选，未登录时应用仍可纯本地离线使用。
 
 ## 5. 许可说明与再分发
 
