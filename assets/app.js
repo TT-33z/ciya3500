@@ -9,7 +9,8 @@
   const WORD_MAP = new Map(WORDS.map((item) => [item.w.toLowerCase(), item]));
   const STORAGE_KEY = 'ciya3500_v1';
   const BACKUP_KEY = 'ciya3500_v1_backup';
-  const RESET_PENDING_KEY = 'ciya3500_reset_pending';
+  // 旧键名沿用；值表示“下次同步必须用本机状态覆盖云端”（重置 / 导入 / 恢复备份）。
+  const OVERWRITE_PENDING_KEY = 'ciya3500_reset_pending';
   const CLOUD_URL = 'https://afzovvufldfhxgsbuagp.supabase.co';
   const CLOUD_KEY = 'sb_publishable_JW3Isd8jccm0ZO1xK89BPw_GgyLLWIS';
   const CLOUD_SESSION_KEY = 'ciya3500_cloud_v1';
@@ -369,7 +370,8 @@
       showToast('没有可恢复的本机备份');
       return;
     }
-    if (!window.confirm('恢复备份会用备份覆盖当前进度，确定？')) return;
+    if (!window.confirm('恢复备份会用备份覆盖当前进度' + (cloud.session ? '和云端进度' : '') + '，确定？')) return;
+    if (cloud.session) markOverwritePending();
     state = sanitizeState(backup.state);
     state.updatedAt = backup.savedAt || state.updatedAt || new Date().toISOString();
     saveState();
@@ -377,20 +379,20 @@
     showToast('已恢复上次本机进度');
   }
 
-  function markResetPending() {
+  function markOverwritePending() {
     try {
       const userId = cloud.session && cloud.session.user && cloud.session.user.id;
-      localStorage.setItem(RESET_PENDING_KEY, userId || '1');
+      localStorage.setItem(OVERWRITE_PENDING_KEY, userId || '1');
     } catch (error) { /* ignore */ }
   }
 
-  function clearResetPending() {
-    try { localStorage.removeItem(RESET_PENDING_KEY); } catch (error) { /* ignore */ }
+  function clearOverwritePending() {
+    try { localStorage.removeItem(OVERWRITE_PENDING_KEY); } catch (error) { /* ignore */ }
   }
 
-  function isResetPending() {
+  function isOverwritePending() {
     try {
-      const value = localStorage.getItem(RESET_PENDING_KEY);
+      const value = localStorage.getItem(OVERWRITE_PENDING_KEY);
       if (!value) return false;
       if (value === '1') return true;
       const userId = cloud.session && cloud.session.user && cloud.session.user.id;
@@ -612,6 +614,109 @@
     return Object.keys(data.words || {}).length > 0 || Object.keys(data.days || {}).length > 0 || Number(data.xp || 0) > 0;
   }
 
+  function canonicalize(value) {
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (value && typeof value === 'object') {
+      const out = {};
+      Object.keys(value).sort().forEach(function (key) {
+        out[key] = canonicalize(value[key]);
+      });
+      return out;
+    }
+    return value;
+  }
+
+  function stateFingerprint(data) {
+    const copy = {};
+    Object.keys(data || {}).forEach(function (key) {
+      if (key !== 'updatedAt') copy[key] = data[key];
+    });
+    return JSON.stringify(canonicalize(copy));
+  }
+
+  function mergeWordState(a, b, preferA) {
+    if (!a) return b;
+    if (!b) return a;
+    const aLast = a.last || '';
+    const bLast = b.last || '';
+    if (aLast !== bLast) return aLast > bLast ? a : b;
+    if (preferA !== null) return preferA ? a : b;
+    if ((Number(a.b) || 0) !== (Number(b.b) || 0)) return (Number(a.b) || 0) > (Number(b.b) || 0) ? a : b;
+    if ((Number(a.r) || 0) !== (Number(b.r) || 0)) return (Number(a.r) || 0) > (Number(b.r) || 0) ? a : b;
+    if ((Number(a.w) || 0) !== (Number(b.w) || 0)) return (Number(a.w) || 0) < (Number(b.w) || 0) ? a : b;
+    if ((a.d || '') !== (b.d || '')) return (a.d || '') < (b.d || '') ? a : b;
+    return a;
+  }
+
+  function mergeWords(a, b, preferA) {
+    const out = {};
+    const keys = Object.keys(a || {}).concat(Object.keys(b || {}));
+    keys.forEach(function (key) {
+      if (Object.prototype.hasOwnProperty.call(out, key)) return;
+      out[key] = mergeWordState((a && a[key]) || null, (b && b[key]) || null, preferA);
+    });
+    return out;
+  }
+
+  function mergeDays(a, b) {
+    const out = {};
+    const keys = Object.keys(a || {}).concat(Object.keys(b || {}));
+    keys.forEach(function (key) {
+      if (Object.prototype.hasOwnProperty.call(out, key)) return;
+      const da = (a && a[key]) || {};
+      const db = (b && b[key]) || {};
+      out[key] = {
+        n: Math.max(Number(da.n) || 0, Number(db.n) || 0),
+        r: Math.max(Number(da.r) || 0, Number(db.r) || 0),
+        c: Math.max(Number(da.c) || 0, Number(db.c) || 0),
+        w: Math.max(Number(da.w) || 0, Number(db.w) || 0),
+        xp: Math.max(Number(da.xp) || 0, Number(db.xp) || 0)
+      };
+    });
+    return out;
+  }
+
+  function mergeStates(localState, cloudState) {
+    const a = sanitizeState(localState);
+    const b = sanitizeState(cloudState);
+    const aTime = Date.parse(a.updatedAt || '') || 0;
+    const bTime = Date.parse(b.updatedAt || '') || 0;
+    const preferA = aTime === bTime ? null : aTime > bTime;
+    const profile = preferA === null
+      ? (JSON.stringify(a.profile) >= JSON.stringify(b.profile) ? a.profile : b.profile)
+      : (preferA ? a.profile : b.profile);
+    const startDate = (a.startDate && b.startDate)
+      ? (a.startDate < b.startDate ? a.startDate : b.startDate)
+      : (a.startDate || b.startDate || defaultState().startDate);
+    return {
+      version: 1,
+      profile: profile,
+      startDate: startDate,
+      xp: Math.max(Number(a.xp) || 0, Number(b.xp) || 0),
+      bestStreak: Math.max(Number(a.bestStreak) || 0, Number(b.bestStreak) || 0),
+      days: mergeDays(a.days, b.days),
+      words: mergeWords(a.words, b.words, preferA),
+      badges: Object.assign({}, a.badges, b.badges),
+      settings: {},
+      updatedAt: ''
+    };
+  }
+
+  function planCloudSync(row) {
+    const cloudState = sanitizeState(row && row.data);
+    const localHas = hasProgress(state);
+    const cloudHas = hasProgress(cloudState);
+    if (!cloudHas) return { action: localHas ? 'upload' : 'none', merged: null };
+    if (!localHas) return { action: 'apply', merged: null };
+    const merged = mergeStates(state, cloudState);
+    const localFp = stateFingerprint(state);
+    const cloudFp = stateFingerprint(cloudState);
+    const mergedFp = stateFingerprint(merged);
+    if (mergedFp === localFp) return { action: cloudFp === localFp ? 'none' : 'upload', merged: null };
+    if (mergedFp === cloudFp) return { action: localFp === cloudFp ? 'none' : 'apply', merged: null };
+    return { action: 'merge', merged: merged };
+  }
+
   function applyCloudState(row) {
     cloud.applying = true;
     try {
@@ -622,7 +727,20 @@
     } finally {
       cloud.applying = false;
     }
-    render();
+    if (route !== 'lesson' && route !== 'result' && !modal) render();
+  }
+
+  function applyMergedState(merged) {
+    cloud.applying = true;
+    try {
+      writeLocalBackup('merge');
+      state = sanitizeState(merged);
+      state.updatedAt = new Date().toISOString();
+      persistState();
+    } finally {
+      cloud.applying = false;
+    }
+    if (route !== 'lesson' && route !== 'result' && !modal) render();
   }
 
   async function syncAfterLogin(options) {
@@ -643,13 +761,13 @@
     cloud.error = '';
     refreshCloudUI();
     try {
-      if (isResetPending()) {
+      if (isOverwritePending()) {
         await uploadCloudProgress(state);
-        clearResetPending();
+        clearOverwritePending();
         cloud.status = 'synced';
         cloud.error = '';
         cloud.lastSync = Date.now();
-        if (!opts.silent) showToast('已清空云端进度');
+        if (!opts.silent) showToast('已同步本机进度到云端');
         return;
       }
       const row = await fetchCloudProgress();
@@ -667,20 +785,30 @@
         applyCloudState(row);
         if (!opts.silent) showToast('已从云端恢复进度');
       } else {
-        const cloudTime = Date.parse((row.data && row.data.updatedAt) || row.updated_at || '') || 0;
-        const localTime = Date.parse(state.updatedAt || '') || 0;
-        if (localTime > cloudTime) {
+        const plan = planCloudSync(row);
+        if (plan.action === 'upload') {
           await uploadCloudProgress(state);
           cloud.status = 'synced';
           cloud.error = '';
           cloud.lastSync = Date.now();
-          if (!opts.silent) showToast('本机进度较新，已上传到云端');
-        } else {
+          if (!opts.silent) showToast('本机进度已上传到云端');
+        } else if (plan.action === 'apply') {
           cloud.status = 'synced';
           cloud.error = '';
           cloud.lastSync = Date.now();
           applyCloudState(row);
           if (!opts.silent) showToast('已从云端恢复进度');
+        } else if (plan.action === 'merge') {
+          applyMergedState(plan.merged);
+          await uploadCloudProgress(state);
+          cloud.status = 'synced';
+          cloud.error = '';
+          cloud.lastSync = Date.now();
+          if (!opts.silent) showToast('已合并两台设备的学习进度');
+        } else {
+          cloud.status = 'synced';
+          cloud.error = '';
+          cloud.lastSync = Date.now();
         }
       }
     } catch (error) {
@@ -721,6 +849,7 @@
     refreshCloudUI();
     try {
       await uploadCloudProgress(state);
+      if (isOverwritePending()) clearOverwritePending();
       cloud.status = 'synced';
       cloud.error = '';
       cloud.lastSync = Date.now();
@@ -3006,8 +3135,9 @@
         if (!data || typeof data !== 'object' || Array.isArray(data) || !data.words || typeof data.words !== 'object' || Array.isArray(data.words)) {
           throw new Error('bad file');
         }
-        if (!window.confirm('导入备份会覆盖当前的学习进度和设置，确定继续吗？')) return;
+        if (!window.confirm('导入备份会覆盖当前的学习进度和设置' + (cloud.session ? '，并覆盖云端进度' : '') + '，确定继续吗？')) return;
         writeLocalBackup('import');
+        if (cloud.session) markOverwritePending();
         state = sanitizeState(data);
         const saved = saveState();
         modal = null;
@@ -3030,7 +3160,7 @@
     const cloudNote = cloud.session ? '本机和云端都会清空' : '本机进度会清空';
     if (!window.confirm('确定要重置全部学习进度吗？' + cloudNote + '。')) return;
     writeLocalBackup('reset');
-    if (cloud.session) markResetPending();
+    if (cloud.session) markOverwritePending();
     try { localStorage.removeItem(STORAGE_KEY); } catch (error) { /* ignore */ }
     state = defaultState();
     state.updatedAt = new Date().toISOString();
@@ -3052,7 +3182,7 @@
         showToast('本机已重置，但云端清除失败，请检查网络后重新点“重置全部”。', 'bad', 6000);
         return;
       }
-      clearResetPending();
+      clearOverwritePending();
     }
     if (saved) {
       showToast('已重置全部进度');
