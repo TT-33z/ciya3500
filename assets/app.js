@@ -182,6 +182,7 @@
       words: {},
       badges: {},
       settings: {},
+      resetAt: '',
       updatedAt: ''
     };
   }
@@ -305,6 +306,7 @@
       words: words,
       badges: sanitizeBadges(source.badges),
       settings: {},
+      resetAt: (typeof source.resetAt === 'string' && !Number.isNaN(Date.parse(source.resetAt))) ? source.resetAt : '',
       updatedAt: inferUpdatedAt(source, words, days)
     };
   }
@@ -682,6 +684,9 @@
     const aTime = Date.parse(a.updatedAt || '') || 0;
     const bTime = Date.parse(b.updatedAt || '') || 0;
     const preferA = aTime === bTime ? null : aTime > bTime;
+    const aReset = Date.parse(a.resetAt || '') || 0;
+    const bReset = Date.parse(b.resetAt || '') || 0;
+    const resetAt = aReset > bReset ? a.resetAt : (bReset > aReset ? b.resetAt : (a.resetAt || b.resetAt || ''));
     const profile = preferA === null
       ? (JSON.stringify(a.profile) >= JSON.stringify(b.profile) ? a.profile : b.profile)
       : (preferA ? a.profile : b.profile);
@@ -698,6 +703,7 @@
       words: mergeWords(a.words, b.words, preferA),
       badges: Object.assign({}, a.badges, b.badges),
       settings: {},
+      resetAt: resetAt,
       updatedAt: ''
     };
   }
@@ -706,15 +712,41 @@
     const cloudState = sanitizeState(row && row.data);
     const localHas = hasProgress(state);
     const cloudHas = hasProgress(cloudState);
-    if (!cloudHas) return { action: localHas ? 'upload' : 'none', merged: null };
-    if (!localHas) return { action: 'apply', merged: null };
+    const localResetAt = Date.parse(state.resetAt || '') || 0;
+    const cloudResetAt = Date.parse(cloudState.resetAt || '') || 0;
+    const localUpdated = Date.parse(state.updatedAt || '') || 0;
+    const cloudUpdated = Date.parse(cloudState.updatedAt || '') || 0;
+
+    // 重置会清掉重置时间之前保存的进度。
+    if (cloudResetAt > localResetAt && cloudResetAt > localUpdated && localHas) {
+      return { action: 'apply', merged: null, reason: 'reset-cloud' };
+    }
+    if (localResetAt > cloudResetAt && localResetAt > cloudUpdated && cloudHas) {
+      return { action: 'upload', merged: null, reason: 'reset-local' };
+    }
+
+    if (!cloudHas) {
+      if (!localHas) return { action: 'none', merged: null, reason: 'both-empty' };
+      if (cloudResetAt > localResetAt) {
+        return { action: 'merge', merged: mergeStates(state, cloudState), reason: 'merge-reset' };
+      }
+      return { action: 'upload', merged: null, reason: 'cloud-empty' };
+    }
+    if (!localHas) {
+      return { action: 'apply', merged: null, reason: 'local-empty' };
+    }
+
     const merged = mergeStates(state, cloudState);
     const localFp = stateFingerprint(state);
     const cloudFp = stateFingerprint(cloudState);
     const mergedFp = stateFingerprint(merged);
-    if (mergedFp === localFp) return { action: cloudFp === localFp ? 'none' : 'upload', merged: null };
-    if (mergedFp === cloudFp) return { action: localFp === cloudFp ? 'none' : 'apply', merged: null };
-    return { action: 'merge', merged: merged };
+    if (mergedFp === localFp) {
+      return { action: cloudFp === localFp ? 'none' : 'upload', merged: null, reason: 'local-ahead' };
+    }
+    if (mergedFp === cloudFp) {
+      return { action: localFp === cloudFp ? 'none' : 'apply', merged: null, reason: 'cloud-ahead' };
+    }
+    return { action: 'merge', merged: merged, reason: 'merge' };
   }
 
   function applyCloudState(row) {
@@ -771,45 +803,31 @@
         return;
       }
       const row = await fetchCloudProgress();
-      const localHas = hasProgress(state);
-      if (!row || !hasProgress(row.data)) {
+      const plan = planCloudSync(row);
+      if (plan.action === 'upload') {
         await uploadCloudProgress(state);
         cloud.status = 'synced';
         cloud.error = '';
         cloud.lastSync = Date.now();
-        if (!opts.silent) showToast(localHas ? '本机进度已上传到云端' : '已连接云端，进度会自动保存');
-      } else if (!localHas) {
+        if (!opts.silent) showToast(plan.reason === 'reset-local' ? '本机重置已同步到云端' : '本机进度已上传到云端');
+      } else if (plan.action === 'apply') {
         cloud.status = 'synced';
         cloud.error = '';
         cloud.lastSync = Date.now();
         applyCloudState(row);
-        if (!opts.silent) showToast('已从云端恢复进度');
+        if (!opts.silent) showToast(plan.reason === 'reset-cloud' ? '已同步云端重置' : '已从云端恢复进度');
+      } else if (plan.action === 'merge') {
+        applyMergedState(plan.merged);
+        await uploadCloudProgress(state);
+        cloud.status = 'synced';
+        cloud.error = '';
+        cloud.lastSync = Date.now();
+        if (!opts.silent) showToast(plan.reason === 'merge-reset' ? '本机进度已上传到云端' : '已合并两台设备的学习进度');
       } else {
-        const plan = planCloudSync(row);
-        if (plan.action === 'upload') {
-          await uploadCloudProgress(state);
-          cloud.status = 'synced';
-          cloud.error = '';
-          cloud.lastSync = Date.now();
-          if (!opts.silent) showToast('本机进度已上传到云端');
-        } else if (plan.action === 'apply') {
-          cloud.status = 'synced';
-          cloud.error = '';
-          cloud.lastSync = Date.now();
-          applyCloudState(row);
-          if (!opts.silent) showToast('已从云端恢复进度');
-        } else if (plan.action === 'merge') {
-          applyMergedState(plan.merged);
-          await uploadCloudProgress(state);
-          cloud.status = 'synced';
-          cloud.error = '';
-          cloud.lastSync = Date.now();
-          if (!opts.silent) showToast('已合并两台设备的学习进度');
-        } else {
-          cloud.status = 'synced';
-          cloud.error = '';
-          cloud.lastSync = Date.now();
-        }
+        cloud.status = 'synced';
+        cloud.error = '';
+        cloud.lastSync = Date.now();
+        if (!opts.silent && plan.reason === 'both-empty') showToast('已连接云端，进度会自动保存');
       }
     } catch (error) {
       cloud.status = navigator.onLine === false ? 'offline' : 'error';
@@ -3163,7 +3181,8 @@
     if (cloud.session) markOverwritePending();
     try { localStorage.removeItem(STORAGE_KEY); } catch (error) { /* ignore */ }
     state = defaultState();
-    state.updatedAt = new Date().toISOString();
+    state.resetAt = new Date().toISOString();
+    state.updatedAt = state.resetAt;
     const saved = persistState();
     lesson = null;
     result = null;
