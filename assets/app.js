@@ -1,6 +1,6 @@
 /* =========================================================
    词芽 3500 — 每天 25 个新词，140 天种下一片词林
-   纯前端、离线可用、数据保存在浏览器 localStorage
+   纯前端、离线可用、数据保存在浏览器 localStorage；可选 Supabase 云同步
    ========================================================= */
 (function () {
   'use strict';
@@ -8,6 +8,8 @@
   const WORDS = Array.isArray(window.WORDS) ? window.WORDS : [];
   const WORD_MAP = new Map(WORDS.map((item) => [item.w.toLowerCase(), item]));
   const STORAGE_KEY = 'ciya3500_v1';
+  const BACKUP_KEY = 'ciya3500_v1_backup';
+  const RESET_PENDING_KEY = 'ciya3500_reset_pending';
   const CLOUD_URL = 'https://afzovvufldfhxgsbuagp.supabase.co';
   const CLOUD_KEY = 'sb_publishable_JW3Isd8jccm0ZO1xK89BPw_GgyLLWIS';
   const CLOUD_SESSION_KEY = 'ciya3500_cloud_v1';
@@ -259,20 +261,50 @@
     return out;
   }
 
+  function latestActivityDate(words, days) {
+    let latest = '';
+    Object.keys(words || {}).forEach(function (key) {
+      const last = words[key] && words[key].last;
+      if (isDateString(last) && last > latest) latest = last;
+    });
+    Object.keys(days || {}).forEach(function (key) {
+      if (isDateString(key) && key > latest) latest = key;
+    });
+    return latest;
+  }
+
+  function inferUpdatedAt(source, words, days) {
+    if (typeof source.updatedAt === 'string' && !Number.isNaN(Date.parse(source.updatedAt))) {
+      return source.updatedAt;
+    }
+    const latest = latestActivityDate(words, days);
+    if (latest) {
+      const date = new Date(latest + 'T00:00:00');
+      if (!Number.isNaN(date.getTime())) return date.toISOString();
+    }
+    if (isDateString(source.startDate) && (Object.keys(words).length || Object.keys(days).length || Number(source.xp) > 0)) {
+      const date = new Date(source.startDate + 'T00:00:00');
+      if (!Number.isNaN(date.getTime())) return date.toISOString();
+    }
+    return '';
+  }
+
   function sanitizeState(raw) {
     const base = defaultState();
     const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const days = sanitizeDays(source.days);
+    const words = sanitizeWords(source.words);
     return {
       version: 1,
       profile: sanitizeProfile(source.profile),
       startDate: isDateString(source.startDate) ? source.startDate : base.startDate,
       xp: safeCount(source.xp),
       bestStreak: safeCount(source.bestStreak),
-      days: sanitizeDays(source.days),
-      words: sanitizeWords(source.words),
+      days: days,
+      words: words,
       badges: sanitizeBadges(source.badges),
       settings: {},
-      updatedAt: typeof source.updatedAt === 'string' && !Number.isNaN(Date.parse(source.updatedAt)) ? source.updatedAt : ''
+      updatedAt: inferUpdatedAt(source, words, days)
     };
   }
 
@@ -304,6 +336,68 @@
     const saved = persistState();
     if (saved) scheduleCloudSync();
     return saved;
+  }
+
+  function readLocalBackup() {
+    try {
+      const raw = localStorage.getItem(BACKUP_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.state) return null;
+      return parsed;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function writeLocalBackup(reason) {
+    if (!hasProgress(state)) return;
+    try {
+      localStorage.setItem(BACKUP_KEY, JSON.stringify({
+        savedAt: new Date().toISOString(),
+        reason: reason || '',
+        state: state
+      }));
+    } catch (error) {
+      // A backup is best-effort; never block the main action because of it.
+    }
+  }
+
+  function restoreLocalBackup() {
+    const backup = readLocalBackup();
+    if (!backup) {
+      showToast('没有可恢复的本机备份');
+      return;
+    }
+    if (!window.confirm('恢复备份会用备份覆盖当前进度，确定？')) return;
+    state = sanitizeState(backup.state);
+    state.updatedAt = backup.savedAt || state.updatedAt || new Date().toISOString();
+    saveState();
+    render();
+    showToast('已恢复上次本机进度');
+  }
+
+  function markResetPending() {
+    try {
+      const userId = cloud.session && cloud.session.user && cloud.session.user.id;
+      localStorage.setItem(RESET_PENDING_KEY, userId || '1');
+    } catch (error) { /* ignore */ }
+  }
+
+  function clearResetPending() {
+    try { localStorage.removeItem(RESET_PENDING_KEY); } catch (error) { /* ignore */ }
+  }
+
+  function isResetPending() {
+    try {
+      const value = localStorage.getItem(RESET_PENDING_KEY);
+      if (!value) return false;
+      if (value === '1') return true;
+      const userId = cloud.session && cloud.session.user && cloud.session.user.id;
+      return !!userId && value === userId;
+    } catch (error) {
+      return false;
+    }
   }
 
   function storageAvailable() {
@@ -361,6 +455,7 @@
       syncing: false,
       authBusy: false,
       applying: false,
+      pendingSync: '',
       syncTimer: null
     };
   }
@@ -409,7 +504,11 @@
       'user already registered': '这个邮箱已经注册过了，直接登录即可',
       'password should be at least 6 characters': '密码至少 6 位',
       'email rate limit exceeded': '发送太频繁，请稍后再试',
-      'is invalid': '邮箱格式不正确，请换一个邮箱',
+      'email address': '邮箱格式不正确，请换一个邮箱',
+      'invalid email': '邮箱格式不正确，请换一个邮箱',
+      'jwt expired': '登录已过期，请重新登录',
+      'invalid jwt': '登录已过期，请重新登录',
+      'refresh token': '登录已过期，请重新登录',
       'failed to fetch': '网络连接失败，请检查网络',
       'networkerror when attempting to fetch resource.': '网络连接失败，请检查网络'
     };
@@ -516,8 +615,9 @@
   function applyCloudState(row) {
     cloud.applying = true;
     try {
+      writeLocalBackup('cloud-restore');
       state = sanitizeState(row.data);
-      state.updatedAt = row.updated_at || state.updatedAt || new Date().toISOString();
+      state.updatedAt = (row.data && row.data.updatedAt) || row.updated_at || state.updatedAt || new Date().toISOString();
       persistState();
     } finally {
       cloud.applying = false;
@@ -534,11 +634,24 @@
       refreshCloudUI();
       return;
     }
+    if (cloud.syncing) {
+      cloud.pendingSync = 'compare';
+      return;
+    }
     cloud.syncing = true;
     cloud.status = 'syncing';
     cloud.error = '';
     refreshCloudUI();
     try {
+      if (isResetPending()) {
+        await uploadCloudProgress(state);
+        clearResetPending();
+        cloud.status = 'synced';
+        cloud.error = '';
+        cloud.lastSync = Date.now();
+        if (!opts.silent) showToast('已清空云端进度');
+        return;
+      }
       const row = await fetchCloudProgress();
       const localHas = hasProgress(state);
       if (!row || !hasProgress(row.data)) {
@@ -554,9 +667,9 @@
         applyCloudState(row);
         if (!opts.silent) showToast('已从云端恢复进度');
       } else {
-        const cloudTime = Date.parse(row.updated_at || '') || 0;
+        const cloudTime = Date.parse((row.data && row.data.updatedAt) || row.updated_at || '') || 0;
         const localTime = Date.parse(state.updatedAt || '') || 0;
-        if (localTime > cloudTime + 5000) {
+        if (localTime > cloudTime) {
           await uploadCloudProgress(state);
           cloud.status = 'synced';
           cloud.error = '';
@@ -582,7 +695,11 @@
       }
     } finally {
       cloud.syncing = false;
+      const pending = cloud.pendingSync;
+      cloud.pendingSync = '';
       refreshCloudUI();
+      if (pending === 'compare') syncAfterLogin({ silent: true });
+      else if (pending === 'upload') scheduleCloudSync();
     }
   }
 
@@ -592,6 +709,10 @@
     if (navigator.onLine === false) {
       cloud.status = 'offline';
       refreshCloudUI();
+      return;
+    }
+    if (cloud.syncing) {
+      if (cloud.pendingSync !== 'compare') cloud.pendingSync = 'upload';
       return;
     }
     cloud.syncing = true;
@@ -616,7 +737,11 @@
       }
     } finally {
       cloud.syncing = false;
+      const pending = cloud.pendingSync;
+      cloud.pendingSync = '';
       refreshCloudUI();
+      if (pending === 'compare') syncAfterLogin({ silent: true });
+      else if (pending === 'upload') scheduleCloudSync();
     }
   }
 
@@ -629,12 +754,12 @@
     }, 1200);
   }
 
-  function refreshCloudUI() {
+  function refreshCloudUI(force) {
     if (route !== 'profile') return;
     const panel = document.getElementById('cloud-panel');
     if (!panel) return;
     const active = document.activeElement;
-    if (active && panel.contains(active) && active.tagName === 'INPUT') return;
+    if (!force && active && panel.contains(active) && active.tagName === 'INPUT') return;
     panel.outerHTML = renderCloudPanel();
   }
 
@@ -689,13 +814,13 @@
     if (!email || !/^\S+@\S+\.\S+$/.test(email)) {
       cloud.error = '请输入有效的邮箱地址';
       cloud.message = '';
-      refreshCloudUI();
+      refreshCloudUI(true);
       return null;
     }
     if (!password || password.length < 6) {
       cloud.error = '密码至少 6 位';
       cloud.message = '';
-      refreshCloudUI();
+      refreshCloudUI(true);
       return null;
     }
     return { email: email, password: password };
@@ -707,17 +832,18 @@
     cloud.authBusy = true;
     cloud.error = '';
     cloud.message = '';
-    refreshCloudUI();
+    refreshCloudUI(true);
     try {
       await cloudSignIn(credentials.email, credentials.password);
       cloud.authBusy = false;
       cloud.status = 'signed-in';
       await syncAfterLogin({ silent: false });
+      refreshCloudUI(true);
     } catch (error) {
       cloud.authBusy = false;
       cloud.error = cloudErrorMessage(error);
       cloud.status = 'signed-out';
-      refreshCloudUI();
+      refreshCloudUI(true);
     }
   }
 
@@ -727,7 +853,7 @@
     cloud.authBusy = true;
     cloud.error = '';
     cloud.message = '';
-    refreshCloudUI();
+    refreshCloudUI(true);
     try {
       const result = await cloudSignUp(credentials.email, credentials.password);
       cloud.authBusy = false;
@@ -735,16 +861,17 @@
         cloud.status = 'signed-in';
         cloud.message = '注册成功，正在同步…';
         await syncAfterLogin({ silent: false });
+        refreshCloudUI(true);
       } else {
         cloud.status = 'signed-out';
         cloud.message = result.message || '验证邮件已发送，请点击邮件里的链接后再回来登录。';
-        refreshCloudUI();
+        refreshCloudUI(true);
       }
     } catch (error) {
       cloud.authBusy = false;
       cloud.error = cloudErrorMessage(error);
       cloud.status = 'signed-out';
-      refreshCloudUI();
+      refreshCloudUI(true);
     }
   }
 
@@ -768,7 +895,12 @@
     cloud.message = '';
     cloud.lastSync = 0;
     cloud.syncing = false;
-    refreshCloudUI();
+    cloud.pendingSync = '';
+    if (cloud.syncTimer) {
+      clearTimeout(cloud.syncTimer);
+      cloud.syncTimer = null;
+    }
+    refreshCloudUI(true);
     showToast('已退出登录，本机进度仍然保留');
   }
 
@@ -1784,12 +1916,14 @@
       '</div>' +
     '</section>';
 
+    const backup = readLocalBackup();
     const dataPanel = '<section class="panel">' +
       '<div class="panel-head"><div><div class="panel-title">数据与备份</div><div class="panel-sub">换设备或换浏览器时，可用云同步，也可以导出 / 导入备份。</div></div></div>' +
       '<div class="data-actions">' +
         '<button class="btn btn-sm btn-soft" data-action="export-json">导出进度</button>' +
         '<button class="btn btn-sm btn-blue" data-action="export-csv">导出学习报告</button>' +
         '<button class="btn btn-sm" data-action="import-json">导入进度</button>' +
+        (backup ? '<button class="btn btn-sm btn-soft" data-action="restore-backup">恢复本机备份</button>' : '') +
         '<button class="btn btn-sm btn-danger" data-action="reset-data">重置全部</button>' +
       '</div>' +
       '<input id="import-file" type="file" accept="application/json,.json" data-input="import-file" hidden>' +
@@ -2873,6 +3007,7 @@
           throw new Error('bad file');
         }
         if (!window.confirm('导入备份会覆盖当前的学习进度和设置，确定继续吗？')) return;
+        writeLocalBackup('import');
         state = sanitizeState(data);
         const saved = saveState();
         modal = null;
@@ -2891,11 +3026,15 @@
     reader.readAsText(file);
   }
 
-  function resetData() {
-    if (!window.confirm('确定要重置全部学习进度吗？此操作不可撤销。')) return;
-    let removed = true;
-    try { localStorage.removeItem(STORAGE_KEY); } catch (error) { removed = false; }
+  async function resetData() {
+    const cloudNote = cloud.session ? '本机和云端都会清空' : '本机进度会清空';
+    if (!window.confirm('确定要重置全部学习进度吗？' + cloudNote + '。')) return;
+    writeLocalBackup('reset');
+    if (cloud.session) markResetPending();
+    try { localStorage.removeItem(STORAGE_KEY); } catch (error) { /* ignore */ }
     state = defaultState();
+    state.updatedAt = new Date().toISOString();
+    const saved = persistState();
     lesson = null;
     result = null;
     modal = null;
@@ -2907,7 +3046,15 @@
     route = 'home';
     if (location.hash !== '#/home') location.hash = '#/home';
     else render();
-    if (removed) {
+    if (cloud.session) {
+      await syncToCloud({ silent: true });
+      if (cloud.status !== 'synced') {
+        showToast('本机已重置，但云端清除失败，请检查网络后重新点“重置全部”。', 'bad', 6000);
+        return;
+      }
+      clearResetPending();
+    }
+    if (saved) {
       showToast('已重置全部进度');
     } else {
       showToast('已重置当前页面，但浏览器存储无法清除，请手动清除站点数据。', 'bad', 6000);
@@ -3020,6 +3167,9 @@
         break;
       case 'cloud-sync':
         handleCloudSync();
+        break;
+      case 'restore-backup':
+        restoreLocalBackup();
         break;
       case 'reset-data':
         resetData();
@@ -3140,6 +3290,11 @@
       }
       return;
     }
+    if (route === 'profile' && event.key === 'Enter' && event.target && (event.target.id === 'cloud-email' || event.target.id === 'cloud-password')) {
+      event.preventDefault();
+      handleCloudSignIn();
+      return;
+    }
     if ((event.key === 'Enter' || event.key === ' ') && event.target.closest) {
       if (event.target.closest('button')) return;
       const row = event.target.closest('[data-action="open-word"]');
@@ -3170,24 +3325,37 @@
     render();
   });
 
-  window.addEventListener('beforeunload', () => { saveState(); });
+  window.addEventListener('beforeunload', () => { persistState(); });
 
   window.addEventListener('online', () => {
     if (!cloud.session) return;
     cloud.status = 'signed-in';
-    scheduleCloudSync();
+    syncAfterLogin({ silent: true });
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState !== 'hidden' || !cloud.session) return;
-    if (cloud.syncTimer) {
-      clearTimeout(cloud.syncTimer);
-      cloud.syncTimer = null;
+    if (!cloud.session) return;
+    if (document.visibilityState === 'hidden') {
+      if (cloud.syncTimer) {
+        clearTimeout(cloud.syncTimer);
+        cloud.syncTimer = null;
+      }
+      syncToCloud({ silent: true });
+    } else if (document.visibilityState === 'visible') {
+      syncAfterLogin({ silent: true });
     }
-    syncToCloud({ silent: true });
   });
 
   window.addEventListener('storage', (event) => {
+    if (event.key === CLOUD_SESSION_KEY) {
+      const session = readCloudSession();
+      cloud.session = session;
+      cloud.user = session ? session.user : null;
+      cloud.status = session ? 'signed-in' : 'signed-out';
+      cloud.error = '';
+      refreshCloudUI(true);
+      return;
+    }
     if (event.key !== STORAGE_KEY) return;
     if (route === 'lesson' || route === 'result' || modal) return;
     try {
