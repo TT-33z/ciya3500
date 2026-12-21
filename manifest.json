@@ -1,0 +1,20 @@
+{
+  "name": "词芽 3500",
+  "short_name": "词芽3500",
+  "description": "每天 25 个新词，140 天种下一片词林。",
+  "lang": "zh-CN",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f7f4e9",
+  "theme_color": "#2f9e6f",
+  "icons": [
+    {
+      "src": "assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
